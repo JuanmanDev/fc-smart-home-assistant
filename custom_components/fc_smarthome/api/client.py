@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 import aiohttp
 
+from .const import DEFAULT_PRIVATE_KEY_B64, DEFAULT_SECURE_DATA
 from .crypto import (
     aes_decrypt_hex,
     aes_encrypt_hex,
@@ -76,7 +77,7 @@ MESSAGE_KEY_MAP = {
 
 
 def _find_protocol_secret(kind: str) -> str | None:
-    """Load a protocol secret (secure_data / private_key) from env or disk."""
+    """Load a protocol secret (secure_data / private_key) from env, disk, or built-in defaults."""
     env_map = {"secure_data": "FC_SECURE_DATA", "private_key": "FC_PRIVATE_KEY_B64"}
     if os.environ.get(env_map.get(kind, "")):
         return os.environ[env_map[kind]]
@@ -91,6 +92,7 @@ def _find_protocol_secret(kind: str) -> str | None:
     candidates = [
         Path.cwd() / ".secrets" / fname,
         Path(__file__).resolve().parents[3] / ".secrets" / fname,
+        Path(__file__).resolve().parent / fname,
         Path.home() / ".fcsmarthome" / fname,
     ]
     for cand in candidates:
@@ -106,7 +108,12 @@ def _find_protocol_secret(kind: str) -> str | None:
                         return value
             except (OSError, ValueError):
                 continue
-    return None
+
+    defaults = {
+        "secure_data": DEFAULT_SECURE_DATA,
+        "private_key": DEFAULT_PRIVATE_KEY_B64,
+    }
+    return defaults.get(kind)
 
 
 class FcClient:

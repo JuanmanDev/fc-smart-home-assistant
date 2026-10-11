@@ -971,4 +971,74 @@ async def test_coordinator_sync_ble_records_simulation():
     assert coord.device_firmware["d1"] == "V4.5.11"
 
 
+# ---------- protocol secrets defaults & fallback ----------
+
+
+def test_default_protocol_secrets_valid():
+    from custom_components.fc_smarthome.api.const import (
+        DEFAULT_PRIVATE_KEY_B64,
+        DEFAULT_SECURE_DATA,
+    )
+    from custom_components.fc_smarthome.api.crypto import load_private_key
+
+    assert DEFAULT_SECURE_DATA.startswith("secureData=")
+    assert len(DEFAULT_SECURE_DATA) > 50
+    assert len(DEFAULT_PRIVATE_KEY_B64) > 100
+    # Must be a valid decryptable RSA private key
+    key = load_private_key(DEFAULT_PRIVATE_KEY_B64)
+    assert key is not None
+
+
+def test_protocol_secrets_fallback_when_no_files(monkeypatch, tmp_path):
+    import custom_components.fc_smarthome as fc
+    from custom_components.fc_smarthome.api.client import _find_protocol_secret
+    from custom_components.fc_smarthome.api.const import (
+        DEFAULT_PRIVATE_KEY_B64,
+        DEFAULT_SECURE_DATA,
+    )
+
+    # Clear env vars
+    monkeypatch.delenv("FC_SECURE_DATA", raising=False)
+    monkeypatch.delenv("FC_PRIVATE_KEY_B64", raising=False)
+
+    # Change cwd to empty tmp_path so .secrets/ does not exist
+    monkeypatch.chdir(tmp_path)
+
+    sec = fc._load_protocol_secret(None, None, "secure_data")
+    priv = fc._load_protocol_secret(None, None, "private_key")
+    assert sec == DEFAULT_SECURE_DATA
+    assert priv == DEFAULT_PRIVATE_KEY_B64
+
+    sec_c = _find_protocol_secret("secure_data")
+    priv_c = _find_protocol_secret("private_key")
+    assert sec_c == DEFAULT_SECURE_DATA
+    assert priv_c == DEFAULT_PRIVATE_KEY_B64
+
+
+def test_protocol_secrets_env_override(monkeypatch, tmp_path):
+    import custom_components.fc_smarthome as fc
+    from custom_components.fc_smarthome.api.client import _find_protocol_secret
+
+    monkeypatch.setenv("FC_SECURE_DATA", "custom_sec_data")
+    monkeypatch.setenv("FC_PRIVATE_KEY_B64", "custom_priv_key")
+    monkeypatch.chdir(tmp_path)
+
+    assert fc._load_protocol_secret(None, None, "secure_data") == "custom_sec_data"
+    assert fc._load_protocol_secret(None, None, "private_key") == "custom_priv_key"
+    assert _find_protocol_secret("secure_data") == "custom_sec_data"
+    assert _find_protocol_secret("private_key") == "custom_priv_key"
+
+
+def test_protocol_secrets_entry_data_override(monkeypatch, tmp_path):
+    import custom_components.fc_smarthome as fc
+
+    monkeypatch.chdir(tmp_path)
+
+    class FakeEntry:
+        data = {"secure_data": "entry_sec", "private_key": "entry_priv"}
+
+    assert fc._load_protocol_secret(None, FakeEntry(), "secure_data") == "entry_sec"
+    assert fc._load_protocol_secret(None, FakeEntry(), "private_key") == "entry_priv"
+
+
 

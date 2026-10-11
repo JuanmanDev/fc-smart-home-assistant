@@ -25,6 +25,29 @@ CONF_CONCURRENT_UNLOCK = "concurrent_unlock"
 
 DEFAULT_POLL_INTERVAL = 30
 
+# Default protocol secrets extracted from the vendor app for cloud session negotiation.
+# Built-in fallback so HACS installations work out of the box without manual file placement.
+# Users can override them via env vars (FC_SECURE_DATA / FC_PRIVATE_KEY_B64) or files on disk.
+DEFAULT_SECURE_DATA = (
+    "secureData=r4DEIGJ7yforf2HWvSqYWtQtuH0sn5l%2B%2BuwpJYLU8yfm%2ByR0SH9XcBUJ8hFpihD%2B"
+    "gpTiRPugCevI95R1%2FS5WbZjPBWSS%2BB42U0226%2FYIPE5mo9BdElrtIXaG63D%2FugCn4zbqu4Gh1c"
+    "QJ9sBQ0VEOGRlyYLRCc9iI3KwIDuPd9wc%3D"
+)
+
+DEFAULT_PRIVATE_KEY_B64 = (
+    "MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBAKWaSP8+8NjqdFfX/zFY3S7MP5N6nbd/KSRM"
+    "7jz4ZdQXiXkrlq1q9RHyPkKviFO/vBqrkC4DdFOYOORUb+qbtrLxFmvVC2dBO9e+VQSFxYdmlEscZkYWvFwc"
+    "pUCH58eOMm3qJas1JWNGHxdb8TD+dh7qAZFIgqoLGdmowyO6nCMrAgMBAAECgYARzeKnPpcaWyqi/x/6qDkv"
+    "fNog+v/V6J/9vR+oAnTANr+a/Wq3vlYW1dqHxON9TZHltChOKiTpj+Yd9k4KBS/BJQHATNv7BgODUxzo1YI9"
+    "9BvHS1i1bWed0P0l/W1rpjGy5cvTYoFN5qfBOfenAFybw9fiJmv4I8EmM60UhNe2YQJBANicgdIiZJOG89Od"
+    "LhczTSPApw97YCEPUkIYNM1TeBFV4skjoO20vT7mBzGO69VtMoVIiAUpD21FgXMhhH52hUkCQQDDt0TSJDyq"
+    "asuyUkDfFzmFixHhLETbQq9Ka6goCOY1rFOhhtRZb53RiSUH1f2oNqAUE7kHiscroBmKv6AusgjTAkBlM4Hn"
+    "xk/NKUDjvkzZZAuHR6wFrLO13m2lGaAZygSPvNuu86ltRYMhTuFPgyGl3lW7Na7vEkb124JmYuN/HiqZAkEA"
+    "jAwogvbLMmcZO5EAOqMz1gudz7MN0pf1NxuySHOVx/J4Ja2FZjoohDfO97x4tlXgVn2GeY8k1mLJ5C8bQE7F"
+    "YQJATBq2/hjOqYlzWsqYtvabIAk3wNS+jKYmee9ERf61zRXK+jSvA2y7ux+CTYlCErzXdfwsb5LrvGdsqo/+"
+    "C3zGNQ=="
+)
+
 ATTR_DEVICE_ID = "device_id"
 ATTR_METHOD = "method"
 ATTR_USER = "user"

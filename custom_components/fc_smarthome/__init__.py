@@ -37,6 +37,8 @@ from .const import (
     CONF_LOCAL_LAN,
     CONF_PASSWORD,
     CONF_REGION,
+    DEFAULT_PRIVATE_KEY_B64,
+    DEFAULT_SECURE_DATA,
     DOMAIN,
     PLATFORMS,
     SERVICE_ADD_USER,
@@ -59,16 +61,17 @@ _LOGGER = logging.getLogger(__name__)
 def _load_protocol_secret(hass, entry, kind: str) -> str | None:
     """Load a protocol secret (secureData / RSA private key).
 
-    Order: config entry data -> environment variable -> secrets file.
-    Secrets files are looked up in HA's config directory (recommended:
+    Order: config entry data -> environment variable -> secrets file -> built-in defaults.
+    Secrets files can be placed in HA's config directory (recommended:
     `<config>/fc_secure_data.json` and `<config>/fc_app_privkey.b64`) or
-    `~/.fcsmarthome/`. Never inside the source tree.
+    `~/.fcsmarthome/`. If absent, built-in defaults extracted from the
+    official app are used so HACS installations work out of the box.
     """
     import json as _json
     import os
     from pathlib import Path
 
-    if entry and entry.data.get(kind):
+    if entry and getattr(entry, "data", None) and entry.data.get(kind):
         return entry.data[kind]
     env_map = {"secure_data": "FC_SECURE_DATA", "private_key": "FC_PRIVATE_KEY_B64"}
     if os.environ.get(env_map.get(kind, "")):
@@ -77,12 +80,18 @@ def _load_protocol_secret(hass, entry, kind: str) -> str | None:
         "secure_data": ("fc_secure_data.json", "secure_data"),
         "private_key": ("fc_app_privkey.b64", None),
     }
+    if kind not in names:
+        return None
     fname, json_key = names[kind]
-    candidates = [
-        Path(hass.config.config_dir) / fname,
+    candidates = []
+    if hass and hasattr(hass, "config") and hasattr(hass.config, "config_dir"):
+        candidates.append(Path(hass.config.config_dir) / fname)
+    candidates.extend([
         Path.home() / ".fcsmarthome" / fname,
         Path.cwd() / ".secrets" / fname,
-    ]
+        Path(__file__).resolve().parent / fname,
+        Path(__file__).resolve().parent / ".secrets" / fname,
+    ])
     for cand in candidates:
         if cand.is_file():
             try:
@@ -96,7 +105,12 @@ def _load_protocol_secret(hass, entry, kind: str) -> str | None:
                         return value
             except (OSError, ValueError):
                 continue
-    return None
+
+    defaults = {
+        "secure_data": DEFAULT_SECURE_DATA,
+        "private_key": DEFAULT_PRIVATE_KEY_B64,
+    }
+    return defaults.get(kind)
 
 if _HA_AVAILABLE:
     CONFIG_SCHEMA = vol.Schema({DOMAIN: vol.Schema({})}, extra=vol.ALLOW_EXTRA)
