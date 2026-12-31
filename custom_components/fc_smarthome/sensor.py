@@ -12,7 +12,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import FcCoordinator
+from .coordinator import FcCoordinator, device_ble_mac
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -89,6 +89,8 @@ class FCLastEventSensor(FCSensorBase):
     """
 
     _attr_icon = "mdi:history"
+    # too large for the recorder (16 KB limit per state)
+    _unrecorded_attributes = frozenset({"access_log"})
 
     def __init__(self, coordinator: FcCoordinator, device_id: str) -> None:
         super().__init__(coordinator, device_id, "last_event", "Last event")
@@ -217,8 +219,5 @@ class FCLockMacSensor(FCSensorBase):
 
     @property
     def native_value(self) -> str | None:
-        dev = self.coordinator.devices.get(self.device_id)
-        if dev:
-            return dev.capabilities.get("bleMac") or dev.capabilities.get("mac")
-        return None
+        return device_ble_mac(self.coordinator.devices.get(self.device_id))
 

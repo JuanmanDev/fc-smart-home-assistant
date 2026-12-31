@@ -25,6 +25,7 @@
     "error": {
       "cannot_connect": "Failed to connect to the FC SmartHome cloud.",
       "invalid_auth": "Invalid email or password.",
+      "login_rejected": "The FC SmartHome cloud refused this login. Check the account, country code and password; the vendor's error code is in the Home Assistant log.",
       "missing_protocol_secrets": "Protocol secrets missing: place fc_secure_data.json and fc_app_privkey.b64 in the config dir or set FC_SECURE_DATA / FC_PRIVATE_KEY_B64."
     },
     "abort": {
@@ -39,9 +40,39 @@
         "data": {
           "poll_interval": "Poll interval (seconds, min 15)",
           "local_lan": "Enable local LAN control (WiFi locks / gateways, local-first)",
-          "local_ble": "Enable local Bluetooth control (requires bleak + USB/BlueZ adapter)"
+          "local_ble": "Enable local Bluetooth control (requires bleak + USB/BlueZ adapter or ESPHome proxy)",
+          "concurrent_unlock": "Try Bluetooth and WiFi/Cloud simultaneously (faster unlock, whichever responds first)"
         }
       }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "battery": { "name": "Battery" },
+      "signal": { "name": "Signal" },
+      "last_event": { "name": "Last event" },
+      "last_unlock_user": { "name": "Last unlock user" },
+      "last_unlock_method": { "name": "Last unlock method" },
+      "last_unlock_time": { "name": "Last unlock time" },
+      "doorbell_last_ring": { "name": "Last doorbell ring" },
+      "doorbell_ring_count": { "name": "Doorbell ring count" },
+      "last_alarm": { "name": "Last alarm" },
+      "firmware_version": { "name": "Firmware version" },
+      "ble_mac": { "name": "Bluetooth MAC" }
+    },
+    "binary_sensor": {
+      "door": { "name": "Door" },
+      "tamper": { "name": "Tamper" },
+      "door_open_long": { "name": "Door open too long" },
+      "motor_error": { "name": "Motor error" },
+      "low_battery": { "name": "Low battery" },
+      "bell_ringing": { "name": "Bell ringing" },
+      "ble_in_range": { "name": "Bluetooth in range" }
+    },
+    "button": {
+      "ring_bell": { "name": "Ring bell" },
+      "beep": { "name": "Locate" },
+      "sync": { "name": "Sync now" }
     }
   }
 }

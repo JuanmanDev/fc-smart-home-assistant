@@ -27,5 +27,15 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e .[dev]
-      - run: python -m pyflakes custom_components/fc_smarthome/ fcctl/ tools/ tests/
+      - run: python -m pyflakes custom_components/fc_smarthome/ fcctl/ tools/ tests/ tests_ha/
       - run: pytest tests/ -q
+
+  test-home-assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: pip install -r tests_ha/requirements.txt
+      - run: pytest tests_ha/ -q --asyncio-mode=auto

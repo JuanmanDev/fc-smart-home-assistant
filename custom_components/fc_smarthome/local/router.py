@@ -103,7 +103,12 @@ class FcTransportRouter:
             _LOGGER.debug("BLE transport error for %s: %s", device_id, err)
             return None
 
-    async def unlock(self, device_id: str, reason: str = "app") -> ControlResult:
+    async def unlock_local(self, device_id: str) -> ControlResult | None:
+        """Unlock over LAN or BLE only; None when no local channel opened it.
+
+        Never touches the cloud, so callers with their own cloud flow do not
+        send a second open command.
+        """
         transport = await self._lan_transport(device_id)
         if transport is not None:
             try:
@@ -130,9 +135,15 @@ class FcTransportRouter:
                 ok = await ble.remote_unlock()
                 if ok:
                     return ControlResult(success=True, message="unlocked via BLE")
-                _LOGGER.debug("BLE unlock returned failure, falling back to cloud")
+                _LOGGER.debug("BLE unlock returned failure")
             except FcLocalError as err:
-                _LOGGER.debug("BLE unlock failed, falling back to cloud: %s", err)
+                _LOGGER.debug("BLE unlock failed: %s", err)
+        return None
+
+    async def unlock(self, device_id: str, reason: str = "app") -> ControlResult:
+        result = await self.unlock_local(device_id)
+        if result is not None:
+            return result
         return await self.client.unlock(device_id, reason=reason)
 
     async def lock(self, device_id: str) -> ControlResult:

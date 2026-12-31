@@ -25,6 +25,7 @@
     "error": {
       "cannot_connect": "Failed to connect to the FC SmartHome cloud.",
       "invalid_auth": "Invalid email or password.",
+      "login_rejected": "The FC SmartHome cloud refused this login. Check the account, country code and password; the vendor's error code is in the Home Assistant log.",
       "missing_protocol_secrets": "Protocol secrets missing: place fc_secure_data.json and fc_app_privkey.b64 in the config dir or set FC_SECURE_DATA / FC_PRIVATE_KEY_B64."
     },
     "abort": {

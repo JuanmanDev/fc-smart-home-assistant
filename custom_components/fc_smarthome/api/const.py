@@ -22,6 +22,11 @@ CONF_PRIVATE_KEY = "private_key"
 CONF_COUNTRY_CODE = "country_code"
 CONF_CONCURRENT_UNLOCK = "concurrent_unlock"
 
+# Values used when an entry has no explicit option (shown in the options form)
+DEFAULT_LOCAL_BLE = True
+DEFAULT_LOCAL_LAN = True
+DEFAULT_CONCURRENT_UNLOCK = False
+
 
 DEFAULT_POLL_INTERVAL = 30
 

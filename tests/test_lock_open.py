@@ -88,17 +88,17 @@ def _make_lock(ble_available: bool, ble_result: str = "ok") -> tuple[FCLock, dic
     if ble_available:
         router.ble_manager = MagicMock()
         if ble_result == "ok":
-            router.unlock = AsyncMock(return_value=MagicMock(
+            router.unlock_local = AsyncMock(return_value=MagicMock(
                 success=True, message="unlocked via BLE"))
         elif ble_result == "fail":
-            router.unlock = AsyncMock(side_effect=RuntimeError("GATT timeout"))
+            router.unlock_local = AsyncMock(side_effect=RuntimeError("GATT timeout"))
         else:
-            router.unlock = AsyncMock(return_value=MagicMock(
+            router.unlock_local = AsyncMock(return_value=MagicMock(
                 success=False, message="BLE unlock returned failure"))
         router.latch = AsyncMock()
     else:
         router.ble_manager = None
-        router.unlock = AsyncMock()
+        router.unlock_local = AsyncMock()
         router.latch = AsyncMock()
 
     lock = FCLock.__new__(FCLock)
@@ -110,7 +110,7 @@ def _make_lock(ble_available: bool, ble_result: str = "ok") -> tuple[FCLock, dic
     lock.hass = MagicMock()
     lock.hass.services = MagicMock()
     lock.hass.services.async_call = AsyncMock()
-    counters = {"client_unlock": coord.client.unlock, "router_unlock": router.unlock,
+    counters = {"client_unlock": coord.client.unlock, "router_unlock": router.unlock_local,
                 "router_latch": router.latch, "client_latch": coord.client.latch}
     return lock, counters
 
@@ -124,7 +124,7 @@ def _short_window(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_open_uses_ble_first_when_available(monkeypatch):
-    """Open must go through the BLE path (router.unlock) when it exists —
+    """Open must go through the BLE path (router.unlock_local) when it exists —
     not the cloud latch that fails with 682 while the lock sleeps."""
     _short_window(monkeypatch)
     lock, counters = _make_lock(ble_available=True)
@@ -234,3 +234,27 @@ async def test_concurrent_unlock_ble_fails_cloud_succeeds(monkeypatch):
     counters["router_unlock"].assert_awaited_once_with("d1")
     lock.coordinator.client.unlock.assert_awaited()
 
+
+@pytest.mark.asyncio
+async def test_concurrent_unlock_cloud_error_does_not_cancel_ble(monkeypatch):
+    """A fast cloud failure must leave the BLE attempt running."""
+    import asyncio
+    from types import MappingProxyType
+
+    from custom_components.fc_smarthome.const import CONF_CONCURRENT_UNLOCK
+
+    _short_window(monkeypatch)
+    lock, _ = _make_lock(ble_available=True)
+    entry = MagicMock()
+    # Home Assistant exposes options as a mappingproxy
+    entry.options = MappingProxyType({CONF_CONCURRENT_UNLOCK: True})
+    lock.coordinator.config_entry = entry
+    lock.coordinator.client.unlock = AsyncMock(side_effect=Exception("cloud down"))
+
+    async def _slow_ble(device_id):
+        await asyncio.sleep(0.02)
+        return MagicMock(success=True)
+
+    lock.router.unlock_local = _slow_ble
+    await lock.async_unlock()
+    lock.coordinator.client.unlock.assert_awaited()

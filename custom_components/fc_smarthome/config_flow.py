@@ -9,9 +9,9 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
 from homeassistant.core import callback
 
-from .api.client import FcClient
+from .api.client import RATE_LIMIT_STATUS, FcClient
 from .api.endpoints import EndpointRegistry
-from .api.errors import FcAuthError, FcError
+from .api.errors import FcApiError, FcAuthError, FcError
 from .const import (
     CONF_COUNTRY_CODE,
     CONF_CONCURRENT_UNLOCK,
@@ -24,6 +24,9 @@ from .const import (
     CONF_POLL_INTERVAL,
     CONF_REGION,
     CONF_TOKEN,
+    DEFAULT_CONCURRENT_UNLOCK,
+    DEFAULT_LOCAL_BLE,
+    DEFAULT_LOCAL_LAN,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
 )
@@ -80,7 +83,9 @@ class FCSmartHomeConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> dict:
         import asyncio
 
-        registry = EndpointRegistry.load(region, endpoints_file or None)
+        registry = await asyncio.to_thread(
+            EndpointRegistry.load, region, endpoints_file or None
+        )
         secrets = await asyncio.to_thread(_protocol_secrets, self.hass)
         if not secrets.get("secure_data") or not secrets.get("private_key_b64"):
             return {"errors": {"base": "missing_protocol_secrets"}}
@@ -92,6 +97,14 @@ class FCSmartHomeConfigFlow(ConfigFlow, domain=DOMAIN):
             await client.login()
         except FcAuthError:
             return {"errors": {"base": "invalid_auth"}}
+        except FcApiError as err:
+            _LOGGER.warning("FC SmartHome login failed: %s", err)
+            # 4xx/5xx and 672 (rate limit) are transport problems; any other
+            # code means the cloud answered and refused this login
+            code = err.code or 0
+            if 400 <= code < 600 or code == RATE_LIMIT_STATUS:
+                return {"errors": {"base": "cannot_connect"}}
+            return {"errors": {"base": "login_rejected"}}
         except FcError:
             return {"errors": {"base": "cannot_connect"}}
         finally:
@@ -124,7 +137,9 @@ class FCSmartHomeConfigFlow(ConfigFlow, domain=DOMAIN):
                     "family_id": family_id or None,
                 }
                 import asyncio as _asyncio
-                registry = EndpointRegistry.load(region, endpoints_file or None)
+                registry = await _asyncio.to_thread(
+                    EndpointRegistry.load, region, endpoints_file or None
+                )
                 secrets = await _asyncio.to_thread(_protocol_secrets, self.hass)
                 client = FcClient(
                     email, password, region, registry,
@@ -204,8 +219,8 @@ class FCSmartHomeConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_reauth_confirm(self, user_input=None):
         errors: dict[str, str] = {}
+        entry = self._get_reauth_entry()
         if user_input is not None:
-            entry = self._get_reauth_entry()
             data = dict(entry.data)
             data[CONF_PASSWORD] = user_input[CONF_PASSWORD]
             result = await self._validate(
@@ -223,6 +238,7 @@ class FCSmartHomeConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="reauth_confirm",
             data_schema=REAUTH_SCHEMA,
+            description_placeholders={"email": entry.data[CONF_EMAIL]},
             errors=errors,
         )
 
@@ -245,15 +261,17 @@ class FCSmartHomeOptionsFlow(OptionsFlow):
                     ): vol.All(vol.Coerce(int), vol.Range(min=15, max=3600)),
                     vol.Optional(
                         CONF_LOCAL_LAN,
-                        default=current.get(CONF_LOCAL_LAN, True),
+                        default=current.get(CONF_LOCAL_LAN, DEFAULT_LOCAL_LAN),
                     ): bool,
                     vol.Optional(
                         CONF_LOCAL_BLE,
-                        default=current.get(CONF_LOCAL_BLE, False),
+                        default=current.get(CONF_LOCAL_BLE, DEFAULT_LOCAL_BLE),
                     ): bool,
                     vol.Optional(
                         CONF_CONCURRENT_UNLOCK,
-                        default=current.get(CONF_CONCURRENT_UNLOCK, True),
+                        default=current.get(
+                            CONF_CONCURRENT_UNLOCK, DEFAULT_CONCURRENT_UNLOCK
+                        ),
                     ): bool,
                 }
             ),
