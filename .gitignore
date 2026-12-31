@@ -18,5 +18,6 @@ fc.flows
 *.pcap
 *.log
 *.txt
+!tests_ha/requirements.txt
 tools/controller_bundle/
 
