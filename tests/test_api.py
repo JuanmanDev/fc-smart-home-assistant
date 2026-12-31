@@ -572,6 +572,7 @@ class _FakeResp:
         self.status = status
         # body is already the wire text: a JSON-quoted hex string
         self._text = body
+        self.cookies = {}
 
     async def text(self):
         return self._text
@@ -611,7 +612,7 @@ async def test_error_envelope_raises_auth():
     body = aes_encrypt_hex(b"0123456789abcdef", '{"result": 1001, "message": "token expired"}')
     c = _logged_in_client(_FakeSession(200, json.dumps(body)))
     with pytest.raises(FcAuthError):
-        await c._request("POST", "https://x/y", payload={})
+        await c._request("POST", "https://x/y", payload={}, relogin=False)
 
 
 @pytest.mark.asyncio
@@ -1041,4 +1042,199 @@ def test_protocol_secrets_entry_data_override(monkeypatch, tmp_path):
     assert fc._load_protocol_secret(None, FakeEntry(), "private_key") == "entry_priv"
 
 
+# ---------- re-login on expired tokens ----------
 
+
+class _ScriptedSession:
+    """Answers each request with the next (status, body) and records tokens."""
+
+    closed = False
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.tokens = []
+
+    def request(self, method, url, data=None, headers=None, **kw):
+        from custom_components.fc_smarthome.api.crypto import aes_decrypt_hex
+
+        body = json.loads(aes_decrypt_hex(b"0123456789abcdef", data))
+        self.tokens.append((headers["token"], body["token"]))
+        return _FakeResp(*self.responses.pop(0))
+
+
+def _envelope(payload: dict) -> str:
+    from custom_components.fc_smarthome.api.crypto import aes_encrypt_hex
+
+    return json.dumps(aes_encrypt_hex(b"0123456789abcdef", json.dumps(payload)))
+
+
+def _relogin_client(session, monkeypatch, error=None):
+    client = _logged_in_client(session)
+    logins = []
+
+    async def _login():
+        logins.append(1)
+        if error:
+            raise error
+        client.tokens = TokenPair(access_token=f"new{len(logins)}")
+
+    monkeypatch.setattr(client, "login", _login)
+    return client, logins
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "expired", [(690, ""), (200, _envelope({"result": 1001, "message": "expired"}))]
+)
+async def test_expired_token_retries_with_the_new_token(monkeypatch, expired):
+    session = _ScriptedSession([expired, (200, _envelope({"result": 1, "data": []}))])
+    client, logins = _relogin_client(session, monkeypatch)
+    result = await client._request("POST", "https://x/y", payload={"token": "tok"})
+    assert result["result"] == 1
+    assert len(logins) == 1
+    # the token travels in the header AND in the body
+    assert session.tokens == [("tok", "tok"), ("new1", "new1")]
+
+
+@pytest.mark.asyncio
+async def test_expired_token_logs_in_only_once(monkeypatch):
+    from custom_components.fc_smarthome.api.errors import FcAuthError
+
+    session = _ScriptedSession([(690, "")] * 5)
+    client, logins = _relogin_client(session, monkeypatch)
+    with pytest.raises(FcAuthError):
+        await client._request("POST", "https://x/y", payload={"token": "tok"})
+    assert len(logins) == 1
+    assert len(session.tokens) == 2
+
+
+@pytest.mark.asyncio
+async def test_outage_during_relogin_is_not_an_auth_error(monkeypatch):
+    from custom_components.fc_smarthome.api.errors import FcConnectionError
+
+    session = _ScriptedSession([(690, "")])
+    client, _ = _relogin_client(session, monkeypatch, FcConnectionError("down"))
+    with pytest.raises(FcConnectionError):
+        await client._request("POST", "https://x/y", payload={"token": "tok"})
+
+
+@pytest.mark.asyncio
+async def test_user_management_requests():
+    from custom_components.fc_smarthome.api.errors import FcNotVerifiedError
+    from custom_components.fc_smarthome.api.models import LockUserType
+
+    client = FcClient("600000000", "pw")
+    client.tokens = TokenPair(access_token="tok")
+    posts = []
+
+    async def _post(path_key, payload=None, auth=True):
+        posts.append((path_key, {k: v for k, v in payload.items() if k != "timestamp"}))
+        return {"result": 1}
+
+    client._post = _post
+    await client.delete_user("d1", "7")
+    await client.rename_user("d1", "7", "Mom")
+    assert posts == [
+        ("users_delete", {"deviceId": "d1", "lockUserId": "7", "token": "tok"}),
+        ("users_update", {"deviceId": "d1", "lockUserId": "7", "userName": "Mom", "token": "tok"}),
+    ]
+    with pytest.raises(FcNotVerifiedError):
+        await client.add_user("d1", "x", LockUserType.PASSWORD, password="1234")
+    with pytest.raises(FcNotVerifiedError):
+        await client.enroll_fingerprint("d1", "x")
+
+
+@pytest.mark.asyncio
+async def test_unlock_local_never_uses_the_cloud():
+    from custom_components.fc_smarthome.local.router import FcTransportRouter
+
+    class _Cloud:
+        async def unlock(self, *args, **kwargs):
+            raise AssertionError("cloud used")
+
+    assert await FcTransportRouter(_Cloud()).unlock_local("d1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("command", "requests"), [("unlock", 1), ("get_devices", 3)])
+async def test_only_reads_are_resent_after_a_timeout(monkeypatch, command, requests):
+    """A resent open command could open the door again after it closed."""
+    import asyncio
+
+    from custom_components.fc_smarthome.api import client as client_mod
+    from custom_components.fc_smarthome.api.errors import FcConnectionError
+
+    class _TimeoutSession:
+        closed = False
+        count = 0
+
+        def request(self, *args, **kwargs):
+            self.count += 1
+            raise asyncio.TimeoutError
+
+    monkeypatch.setattr(client_mod, "RETRY_BACKOFF", 0)
+    session = _TimeoutSession()
+    client = _logged_in_client(session)
+    client.tokens.family_id = "1"
+    args = ("d1",) if command == "unlock" else ()
+    with pytest.raises(FcConnectionError):
+        await getattr(client, command)(*args)
+    assert session.count == requests
+
+
+# ---------- handshake and login ----------
+
+
+class _HandshakeSession:
+    closed = False
+
+    def __init__(self, result):
+        self.result = result
+
+    def post(self, url, **kw):
+        if isinstance(self.result, Exception):
+            raise self.result
+        return _FakeResp(*self.result)
+
+
+@pytest.mark.asyncio
+async def test_handshake_failures_are_not_auth_errors():
+    import aiohttp
+
+    from custom_components.fc_smarthome.api.errors import FcApiError, FcConnectionError
+
+    for result, expected in [
+        ((503, "busy"), FcApiError),
+        ((200, "<html>maintenance</html>"), FcConnectionError),
+        ((200, '{"result": 0, "message": "no"}'), FcApiError),
+        (aiohttp.ClientConnectionError("down"), FcConnectionError),
+    ]:
+        with pytest.raises(expected):
+            await _logged_in_client(_HandshakeSession(result))._handshake()
+
+
+@pytest.mark.asyncio
+async def test_rejected_token_falls_back_to_the_password(monkeypatch):
+    from custom_components.fc_smarthome.api.errors import FcApiError
+
+    client = _logged_in_client(None)
+    paths = []
+
+    async def _handshake():
+        return b""
+
+    async def _post(path_key, payload=None, auth=True):
+        paths.append(path_key)
+        if path_key == "login_token":
+            raise FcApiError("rejected", code=5)
+        return {"data": {"token": "fresh"}}
+
+    monkeypatch.setattr(client, "_handshake", _handshake)
+    monkeypatch.setattr(client, "_post", _post)
+    assert (await client.login()).access_token == "fresh"
+    assert paths == ["login_token", "login"]
+
+    # without a stored password the original error is kept
+    client._password = ""
+    with pytest.raises(FcApiError):
+        await client.login()

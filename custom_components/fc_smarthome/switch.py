@@ -6,9 +6,11 @@ import logging
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .api.errors import FcError
 from .const import DOMAIN
 from .coordinator import FcCoordinator
 
@@ -49,9 +51,14 @@ class FCChildLockSwitch(CoordinatorEntity, SwitchEntity):
         return status.child_lock if status else None
 
     async def async_turn_on(self, **kwargs):
-        await self.coordinator.client.set_child_lock(self.device_id, True)
-        await self.coordinator.async_request_refresh()
+        await self._set_child_lock(True)
 
     async def async_turn_off(self, **kwargs):
-        await self.coordinator.client.set_child_lock(self.device_id, False)
+        await self._set_child_lock(False)
+
+    async def _set_child_lock(self, enabled: bool) -> None:
+        try:
+            await self.coordinator.client.set_child_lock(self.device_id, enabled)
+        except FcError as err:
+            raise HomeAssistantError(f"Could not change the child lock: {err}") from err
         await self.coordinator.async_request_refresh()

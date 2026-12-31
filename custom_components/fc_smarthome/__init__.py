@@ -15,7 +15,11 @@ try:  # pragma: no cover - HA environment
 
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
-    from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+    from homeassistant.exceptions import (
+        ConfigEntryAuthFailed,
+        ConfigEntryNotReady,
+        HomeAssistantError,
+    )
     from homeassistant.helpers import config_validation as cv
 
     _HA_AVAILABLE = True
@@ -23,12 +27,13 @@ except ImportError:  # library-only environment (CLI, tests)
     _HA_AVAILABLE = False
     vol = None
     ConfigEntry = HomeAssistant = ServiceCall = SupportsResponse = None
-    ConfigEntryNotReady = HomeAssistantError = None
+    ConfigEntryAuthFailed = ConfigEntryNotReady = HomeAssistantError = None
     cv = None
 
 from .api.client import FcClient
 from .api.endpoints import EndpointRegistry
-from .api.models import LockUserType, TokenPair, parse_ts
+from .api.errors import FcAuthError, FcError
+from .api.models import LockUserType, TokenPair
 from .const import (
     CONF_COUNTRY_CODE,
     CONF_EMAIL,
@@ -37,6 +42,8 @@ from .const import (
     CONF_LOCAL_LAN,
     CONF_PASSWORD,
     CONF_REGION,
+    DEFAULT_LOCAL_BLE,
+    DEFAULT_LOCAL_LAN,
     DEFAULT_PRIVATE_KEY_B64,
     DEFAULT_SECURE_DATA,
     DOMAIN,
@@ -53,7 +60,7 @@ from .const import (
     SERVICE_BLE_UNLOCK,
     SERVICE_BLE_PROBE,
 )
-from .coordinator import FcCoordinator
+from .coordinator import FcCoordinator, device_ble_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -165,7 +172,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not _HA_AVAILABLE:  # pragma: no cover - never happens inside HA
         raise RuntimeError("Home Assistant runtime required")
     hass.data.setdefault(DOMAIN, {})
-    endpoints = EndpointRegistry.load(
+    # file I/O must stay off the event loop (HA blocks sync calls in the loop)
+    endpoints = await hass.async_add_executor_job(
+        EndpointRegistry.load,
         entry.data.get(CONF_REGION, "us"),
         entry.data.get(CONF_ENDPOINTS_FILE) or None,
     )
@@ -176,13 +185,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             data={**entry.data, "tokens": tokens.to_dict()},
         )
 
-    # file I/O must stay off the event loop (HA blocks sync calls in the loop)
-    import asyncio as _asyncio
-
-    secure_data = await _asyncio.to_thread(
+    secure_data = await hass.async_add_executor_job(
         _load_protocol_secret, hass, entry, "secure_data"
     )
-    private_key_b64 = await _asyncio.to_thread(
+    private_key_b64 = await hass.async_add_executor_job(
         _load_protocol_secret, hass, entry, "private_key"
     )
     if not secure_data or not private_key_b64:
@@ -208,34 +214,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # a restart. login() renews the token via the cheaper loginToken
         # path first and falls back to a full password login.
         client.tokens = TokenPair.from_dict(entry.data["tokens"])
+    coordinator = FcCoordinator(hass, entry, client)
     try:
         await client.login()
-    except Exception as err:  # noqa: BLE001
-        if not client.tokens or not client.has_session:
-            raise ConfigEntryNotReady(f"FC SmartHome login failed: {err}") from err
-        _LOGGER.warning("FC SmartHome login failed; continuing with cached token: %s", err)
-
-    coordinator = FcCoordinator(hass, entry, client)
-    await coordinator.async_config_entry_first_refresh()
-
-    # Auto-backfill: when an account is added (first setup) import the
-    # full cloud history so sensors/access-log/statistics are complete
-    # right away instead of requiring a manual import_history call.
-    if not entry.data.get("history_backfilled"):
-        entry.async_on_unload(
-            hass.async_create_task(_async_backfill_history(hass, entry, coordinator))
-        )
+        await coordinator.async_config_entry_first_refresh()
+    except FcAuthError as err:
+        await client.close()
+        raise ConfigEntryAuthFailed(f"FC SmartHome login failed: {err}") from err
+    except FcError as err:
+        await client.close()
+        raise ConfigEntryNotReady(f"FC SmartHome login failed: {err}") from err
+    except (ConfigEntryAuthFailed, ConfigEntryNotReady):
+        await client.close()
+        raise
 
     # Local-first transport router (LAN -> BLE -> cloud)
-    ble_opt = entry.options.get(CONF_LOCAL_BLE)
-    ble_enabled = ble_opt if ble_opt is not None else endpoints.ble.get("enabled", True)
-    lan_opt = entry.options.get(CONF_LOCAL_LAN)
-    lan_enabled = lan_opt if lan_opt is not None else False
+    ble_enabled = entry.options.get(CONF_LOCAL_BLE, DEFAULT_LOCAL_BLE)
+    lan_enabled = entry.options.get(CONF_LOCAL_LAN, DEFAULT_LOCAL_LAN)
 
     router = None
     if ble_enabled or lan_enabled:
         router = await _setup_local(
-            hass, entry, endpoints, client, coordinator, ble_enabled=ble_enabled
+            endpoints, client, coordinator, hass, ble_enabled=ble_enabled
+        )
+    if lan_enabled and endpoints.lan.get("enabled", True):
+        # takes several seconds and only logs what it finds
+        entry.async_create_background_task(
+            hass, _async_log_lan_devices(), "fc_smarthome_lan_discovery"
         )
 
     hass.data[DOMAIN][entry.entry_id] = {
@@ -243,19 +248,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "coordinator": coordinator,
         "ble": router.ble_manager if router else None,
         "router": router,
+        "options": dict(entry.options),
     }
 
     # Register Home Assistant bluetooth callbacks if BLE is active
     if router and router.ble_manager:
         for device_id, dev in coordinator.devices.items():
-            ble_mac = dev.capabilities.get("bleMac") or dev.capabilities.get("mac")
+            ble_mac = device_ble_mac(dev)
             if ble_mac:
                 _setup_ble_callback(hass, entry, coordinator, device_id, ble_mac)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(_reload_entry))
+    entry.async_on_unload(entry.add_update_listener(_async_entry_updated))
 
     _register_services(hass)
+
+    # Auto-backfill: when an account is added (first setup) import the
+    # full cloud history so sensors/access-log/statistics are complete
+    # right away instead of requiring a manual import_history call.
+    if not entry.data.get("history_backfilled"):
+        entry.async_create_background_task(
+            hass,
+            _async_backfill_history(hass, entry, coordinator),
+            "fc_smarthome_history_backfill",
+        )
     return True
 
 
@@ -302,17 +318,16 @@ def _setup_ble_callback(
 
 
 async def _setup_local(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
     endpoints,
     client,
     coordinator,
+    hass: HomeAssistant,
     ble_enabled: bool = True,
 ):
     """Build the local transport router with LAN + BLE channels."""
     try:
         from .local.ble import BleConfig, FcBleManager
-        from .local.lan import LanConfig, discover_lan_devices
+        from .local.lan import LanConfig
         from .local.router import FcTransportRouter
     except ImportError as err:
         _LOGGER.warning("Local control unavailable: %s", err)
@@ -328,31 +343,9 @@ async def _setup_local(
     router = FcTransportRouter(client, ble_manager=ble_manager, lan_config=lan_config)
     coordinator.router = router
 
-    # LAN discovery (best-effort, non-blocking on failure)
-    if endpoints.lan.get("enabled", True):
-        try:
-            devices = await discover_lan_devices(timeout=5.0)
-            for d in devices:
-                _LOGGER.debug("LAN discovery found %s (%s)", d["ip"], d["source"])
-            if devices:
-                # probe coap on found ips to identify Alink devices
-                from .local.lan import probe_coap
-
-                for d in devices:
-                    if d["source"] == "udp-broadcast":
-                        result = await probe_coap(d["ip"])
-                        if result:
-                            _LOGGER.info(
-                                "Alink device confirmed at %s (code %s)",
-                                result["ip"],
-                                result["coap_code"],
-                            )
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("LAN discovery skipped: %s", err)
-
     # Register known BLE MACs from devices
     for device_id, dev in coordinator.devices.items():
-        ble_mac = dev.capabilities.get("bleMac") or dev.capabilities.get("mac")
+        ble_mac = device_ble_mac(dev)
         if ble_mac:
             router.register_ble(device_id, ble_mac)
             if router.ble_manager:
@@ -371,19 +364,44 @@ async def _setup_local(
     return router
 
 
-async def _reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+async def _async_log_lan_devices() -> None:
+    """Best-effort LAN discovery, for diagnostics in the log only."""
+    from .local.lan import discover_lan_devices, probe_coap
+
+    try:
+        for d in await discover_lan_devices(timeout=5.0):
+            _LOGGER.debug("LAN discovery found %s (%s)", d["ip"], d["source"])
+            if d["source"] != "udp-broadcast":
+                continue
+            # probe coap on found ips to identify Alink devices
+            if result := await probe_coap(d["ip"]):
+                _LOGGER.info(
+                    "Alink device confirmed at %s (code %s)",
+                    result["ip"],
+                    result["coap_code"],
+                )
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("LAN discovery skipped: %s", err)
+
+
+async def _async_entry_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload when the options change.
+
+    Listeners also run for data-only updates (renewed token, backfill flag);
+    reloading for those would restart the integration on every re-login.
+    """
+    data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if data and data["options"] == dict(entry.options):
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def _async_backfill_history(hass: HomeAssistant, entry: ConfigEntry, coordinator) -> None:
     """One-shot full-history import after account add (marks entry when done)."""
-    from .api.models import parse_ts
-
     try:
         for device_id in list(coordinator.devices):
             events = await coordinator.client.get_history(device_id, limit=0, from_ms=0)
-            for ev in sorted(events, key=lambda e: e.timestamp or parse_ts(1)):
-                coordinator._process_new_events_single(ev)
+            coordinator._process_new_events(device_id, events, fire=False)
             coordinator.prime_from_history(device_id, events)
             battery_points = _battery_points(events)
             if battery_points:
@@ -399,6 +417,18 @@ async def _async_backfill_history(hass: HomeAssistant, entry: ConfigEntry, coord
     hass.config_entries.async_update_entry(
         entry, data={**entry.data, "history_backfilled": True}
     )
+
+
+def _wrap_errors(handler):
+    """Show FcError messages in the UI instead of an unknown-error trace."""
+
+    async def _wrapped(call: ServiceCall):
+        try:
+            return await handler(call)
+        except FcError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    return _wrapped
 
 
 def _client_for_service(hass: HomeAssistant, device_id: str):
@@ -443,11 +473,7 @@ def _import_battery_stats(hass: HomeAssistant, device_id: str,
         "statistic_id": statistic_id,
         "name": f"Smart Lock Battery ({device_id[:8]})",
         "unit_of_measurement": "%",
-        "has_mean": True,
         "has_sum": False,
-        "mean_type": {  # HA >= 2026.4 requires explicit mean type
-            # keep compatible: only set when supported by the running HA
-        }.get("type") or "arithmetic",
     }
     # keep one point per hour boundary (recorder convention), newest last
     by_hour: dict[int, list[int]] = {}
@@ -458,14 +484,25 @@ def _import_battery_stats(hass: HomeAssistant, device_id: str,
         {
             "start": datetime.fromtimestamp(hour, tz=dt_timezone.utc),
             "mean": sum(vals) / len(vals),
-            "sum": None,
         }
         for hour, vals in sorted(by_hour.items())
     ]
     if not stats:
         return 0
     try:
+        from homeassistant.components.recorder.models import StatisticMetaData
         from homeassistant.components.recorder.statistics import async_add_external_statistics
+
+        # each HA version only accepts the metadata fields it knows
+        fields = StatisticMetaData.__annotations__
+        if "mean_type" in fields:
+            from homeassistant.components.recorder.models import StatisticMeanType
+
+            metadata["mean_type"] = StatisticMeanType.ARITHMETIC
+        else:
+            metadata["has_mean"] = True
+        if "unit_class" in fields:
+            metadata["unit_class"] = None
         async_add_external_statistics(hass, metadata, stats)
         return len(stats)
     except Exception as err:
@@ -489,14 +526,17 @@ def _register_services(hass: HomeAssistant) -> None:
                 try:
                     events = await client.get_history(device_id, limit=100)
                     entries = [ev.to_dict() for ev in events]
-                    for ev in events:
-                        coordinator._process_new_events_single(ev)
+                    coordinator._process_new_events(device_id, events, only_newer=True)
                 except Exception as err:
                     _LOGGER.debug("Cloud history fetch failed: %s", err)
             return {"entries": entries}
 
         hass.services.async_register(
-            DOMAIN, SERVICE_FETCH_HISTORY, _fetch_history, supports_response=SupportsResponse.OPTIONAL
+            DOMAIN,
+            SERVICE_FETCH_HISTORY,
+            _fetch_history,
+            schema=DEVICE_ID_SCHEMA,
+            supports_response=SupportsResponse.OPTIONAL,
         )
 
     if not hass.services.has_service(DOMAIN, SERVICE_IMPORT_HISTORY):
@@ -505,10 +545,9 @@ def _register_services(hass: HomeAssistant) -> None:
             """Backfill the lock's cloud history into Home Assistant.
 
             - full access log into the coordinator (last_unlock_* sensors,
-               access-log attributes, event feed)
+               access-log attributes); old events never fire triggers
             - battery readings into recorder statistics so the battery
               sensor keeps long-term charts
-            - optional per-event HA events for automation backfills
             """
             device_id = call.data["device_id"]
             days = int(call.data.get("days") or 0)  # 0 = everything
@@ -519,11 +558,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 from_ms = int((time.time() - days * 86400) * 1000)
             events = await client.get_history(device_id, limit=0, from_ms=from_ms)
 
-            # replay oldest-first so the access log ends up newest-first
-            imported = 0
-            for ev in sorted(events, key=lambda e: e.timestamp or parse_ts(1)):
-                if coordinator._process_new_events_single(ev):
-                    imported += 1
+            imported = coordinator._process_new_events(device_id, events, fire=False)
 
             # derive session state from the fetched window (last unlock,
             # last bell ring, ring count) and persist battery statistics
@@ -548,7 +583,7 @@ def _register_services(hass: HomeAssistant) -> None:
         hass.services.async_register(
             DOMAIN,
             SERVICE_IMPORT_HISTORY,
-            _import_history,
+            _wrap_errors(_import_history),
             schema=vol.Schema(
                 {
                     vol.Required("device_id"): cv.string,
@@ -570,7 +605,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 card_id=call.data.get("card_id"),
             )
 
-        hass.services.async_register(DOMAIN, SERVICE_ADD_USER, _add_user, ADD_USER_SCHEMA)
+        hass.services.async_register(DOMAIN, SERVICE_ADD_USER, _wrap_errors(_add_user), ADD_USER_SCHEMA)
 
     if not hass.services.has_service(DOMAIN, SERVICE_DELETE_USER):
 
@@ -578,7 +613,7 @@ def _register_services(hass: HomeAssistant) -> None:
             client, _ = _client_for_service(hass, call.data["device_id"])
             await client.delete_user(call.data["device_id"], call.data["user_id"])
 
-        hass.services.async_register(DOMAIN, SERVICE_DELETE_USER, _delete_user, DELETE_USER_SCHEMA)
+        hass.services.async_register(DOMAIN, SERVICE_DELETE_USER, _wrap_errors(_delete_user), DELETE_USER_SCHEMA)
 
     if not hass.services.has_service(DOMAIN, SERVICE_RENAME_USER):
 
@@ -586,7 +621,7 @@ def _register_services(hass: HomeAssistant) -> None:
             client, _ = _client_for_service(hass, call.data["device_id"])
             await client.rename_user(call.data["device_id"], call.data["user_id"], call.data["name"])
 
-        hass.services.async_register(DOMAIN, SERVICE_RENAME_USER, _rename_user, RENAME_USER_SCHEMA)
+        hass.services.async_register(DOMAIN, SERVICE_RENAME_USER, _wrap_errors(_rename_user), RENAME_USER_SCHEMA)
 
     if not hass.services.has_service(DOMAIN, SERVICE_ENROLL_FINGERPRINT):
 
@@ -595,7 +630,7 @@ def _register_services(hass: HomeAssistant) -> None:
             await client.enroll_fingerprint(call.data["device_id"], call.data["name"])
 
         hass.services.async_register(
-            DOMAIN, SERVICE_ENROLL_FINGERPRINT, _enroll, ENROLL_FINGERPRINT_SCHEMA
+            DOMAIN, SERVICE_ENROLL_FINGERPRINT, _wrap_errors(_enroll), ENROLL_FINGERPRINT_SCHEMA
         )
 
     if not hass.services.has_service(DOMAIN, SERVICE_RING_BELL):
@@ -606,7 +641,7 @@ def _register_services(hass: HomeAssistant) -> None:
             if not result.success:
                 raise HomeAssistantError(result.message)
 
-        hass.services.async_register(DOMAIN, SERVICE_RING_BELL, _ring, DEVICE_ID_SCHEMA)
+        hass.services.async_register(DOMAIN, SERVICE_RING_BELL, _wrap_errors(_ring), DEVICE_ID_SCHEMA)
 
     if not hass.services.has_service(DOMAIN, SERVICE_BEEP):
 
@@ -616,7 +651,7 @@ def _register_services(hass: HomeAssistant) -> None:
             if not result.success:
                 raise HomeAssistantError(result.message)
 
-        hass.services.async_register(DOMAIN, SERVICE_BEEP, _beep, DEVICE_ID_SCHEMA)
+        hass.services.async_register(DOMAIN, SERVICE_BEEP, _wrap_errors(_beep), DEVICE_ID_SCHEMA)
 
     if not hass.services.has_service(DOMAIN, SERVICE_SET_CHILD_LOCK):
 
@@ -624,7 +659,7 @@ def _register_services(hass: HomeAssistant) -> None:
             client, _ = _client_for_service(hass, call.data["device_id"])
             await client.set_child_lock(call.data["device_id"], call.data["enabled"])
 
-        hass.services.async_register(DOMAIN, SERVICE_SET_CHILD_LOCK, _child_lock, CHILD_LOCK_SCHEMA)
+        hass.services.async_register(DOMAIN, SERVICE_SET_CHILD_LOCK, _wrap_errors(_child_lock), CHILD_LOCK_SCHEMA)
 
     if not hass.services.has_service(DOMAIN, SERVICE_BLE_PROBE):
 
@@ -647,11 +682,7 @@ def _register_services(hass: HomeAssistant) -> None:
                     "the integration options)"
                 )
             dev = coordinator.devices.get(device_id)
-            mac = dev.capabilities.get("bleMac") or dev.capabilities.get("mac") if dev else None
-            if mac:
-                from .local.router import _normalize_mac as _norm
-
-                mac = _norm(mac)
+            mac = device_ble_mac(dev)
             raw_uid = (dev.raw.get("uid") if dev else None) or ""
             # VERIFIED from the app's H5 bundle (chunk-d8ca607a @46450): every
             # BLE plugin call passes device.deviceBindUserId as the lockId:
@@ -729,7 +760,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 )
             )
 
-        hass.services.async_register(DOMAIN, SERVICE_BLE_PROBE, _ble_probe, DEVICE_ID_SCHEMA)
+        hass.services.async_register(DOMAIN, SERVICE_BLE_PROBE, _wrap_errors(_ble_probe), DEVICE_ID_SCHEMA)
 
     if not hass.services.has_service(DOMAIN, SERVICE_BLE_UNLOCK):
 
@@ -741,7 +772,9 @@ def _register_services(hass: HomeAssistant) -> None:
             if not router or not router.ble_manager:
                 raise HomeAssistantError("BLE not enabled for this entry")
             dev = coordinator.devices.get(device_id)
-            mac = dev.capabilities.get("bleMac") or dev.capabilities.get("mac") if dev else None
+            mac = device_ble_mac(dev)
+            if mac is None:
+                raise HomeAssistantError("The cloud reports no Bluetooth address for this lock")
             # the handshake identity is deviceBindUserId (verified from
             # the app bundle: every $plugin call passes deviceBindUserId)
             bind_uid = (
@@ -749,11 +782,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 or (dev.capabilities.get("deviceBindUserId") if dev else None)
                 or device_id
             )
-            if mac:
-                from .local.router import _normalize_mac as _norm
-
-                mac = _norm(mac)
-                router.ble_manager.register_lock_id(mac, bind_uid)
+            router.ble_manager.register_lock_id(mac, bind_uid)
             # manager.transport() retries the GATT connect internally
             transport = await router.ble_manager.transport(mac)
             try:
@@ -768,11 +797,12 @@ def _register_services(hass: HomeAssistant) -> None:
                 await transport.disconnect()
                 raise
 
-        hass.services.async_register(DOMAIN, SERVICE_BLE_UNLOCK, _ble_unlock, DEVICE_ID_SCHEMA)
+        hass.services.async_register(DOMAIN, SERVICE_BLE_UNLOCK, _wrap_errors(_ble_unlock), DEVICE_ID_SCHEMA)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     data = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if data:
         ble = data.get("ble")
@@ -782,4 +812,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception:  # noqa: BLE001
                 pass
         await data["client"].close()
-    return unload_ok
+    return True

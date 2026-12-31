@@ -25,6 +25,7 @@
     "error": {
       "cannot_connect": "Error al conectar con la nube de FC SmartHome.",
       "invalid_auth": "Correo o contrasena no validos.",
+      "login_rejected": "La nube de FC SmartHome ha rechazado el inicio de sesión. Revisa la cuenta, el prefijo y la contraseña; el código de error del fabricante está en el registro de Home Assistant.",
       "missing_protocol_secrets": "Faltan secretos del protocolo: coloca fc_secure_data.json y fc_app_privkey.b64 en el directorio de configuracion o define FC_SECURE_DATA / FC_PRIVATE_KEY_B64."
     },
     "abort": {

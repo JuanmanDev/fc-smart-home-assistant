@@ -1,6 +1,6 @@
 add_user:
   name: Add user
-  description: Adds a passcode, card or NFC user to a FC SmartHome lock.
+  description: Not supported yet (always fails); add users with the FC SmartHome app.
   fields:
     device_id:
       name: Device
@@ -81,7 +81,7 @@ rename_user:
         text:
 enroll_fingerprint:
   name: Enroll fingerprint
-  description: Starts fingerprint enrollment; touch the sensor on the lock several times.
+  description: Not supported yet (always fails); enroll fingerprints with the FC SmartHome app.
   fields:
     device_id:
       name: Device
@@ -95,7 +95,7 @@ enroll_fingerprint:
         text:
 fetch_history:
   name: Fetch history
-  description: Pulls up to 100 recent access events and returns them (and fires events).
+  description: Pulls up to 100 recent access events and returns them (fires triggers only for new ones).
   fields:
     device_id:
       name: Device

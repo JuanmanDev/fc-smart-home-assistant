@@ -39,10 +39,10 @@ app for everything you'd want from a home-automation hub:
 | Beep / locate safe | ⚠️ hardware dependent | ⚠️ | `button.*_beep` (disabled by default) |
 | Child lock mode | ✅ | | `switch.*_child_lock` |
 | List users (finger/pass/card/NFC) | ✅ | | `fcctl users` |
-| Add user (passcode, card id) | ✅ | | `fc_smarthome.add_user` |
-| Delete user | ✅ | | `fc_smarthome.delete_user` |
-| Rename user | ✅ | | `fc_smarthome.rename_user` |
-| Fingerprint enrollment | ✅ | | `fc_smarthome.enroll_fingerprint` |
+| Add user (passcode, card id) | ❌ use the app | | payload not verified yet |
+| Delete user | ⚠️ untested on hardware | | `fc_smarthome.delete_user` |
+| Rename user | ⚠️ untested on hardware | | `fc_smarthome.rename_user` |
+| Fingerprint enrollment | ❌ use the app | | payload not verified yet |
 | Real-time push events | history-delta | ✅ push | `event.*` entity + `fc_smarthome_event` bus event |
 | **Local LAN / TCP 4067 control** | | ✅ reversed | Direct TCP 4067 / NAT redirect ([guide](docs/LOCAL-WIFI-ARCHITECTURE.md)) |
 | **Dual-channel concurrent unlock** | ✅ | ✅ | Race BLE & Cloud/WiFi simultaneously (options flow) |
@@ -262,15 +262,7 @@ trigger:
 ### Services (Developer Tools → Actions)
 
 ```yaml
-# add a temporary passcode
-action: fc_smarthome.add_user
-data:
-  device_id: "<device-id>"
-  name: "Guest"
-  user_type: password
-  password: "8462"
-
-# remove it again
+# remove a lock user
 action: fc_smarthome.delete_user
 data:
   device_id: "<device-id>"
@@ -282,12 +274,6 @@ data:
   device_id: "<device-id>"
   user_id: "3"
   name: "Index finger"
-
-# enroll new fingerprint (touch sensor on lock several times)
-action: fc_smarthome.enroll_fingerprint
-data:
-  device_id: "<device-id>"
-  name: "Mom"
 
 # ring the doorbell / find the safe
 action: fc_smarthome.ring_bell
@@ -364,6 +350,14 @@ pip install -e .[dev]
 pytest tests/ -q
 ```
 
+`tests_ha/` runs the integration inside a real Home Assistant core with a fake
+cloud (Linux or WSL, Python 3.14):
+
+```bash
+pip install -r tests_ha/requirements.txt
+pytest tests_ha/ -q --asyncio-mode=auto
+```
+
 Project layout (single source of truth for CLI and HA):
 
 ```
@@ -396,6 +390,18 @@ tests/test_api.py
    coordinator cycle.
 
 ## FAQ / Troubleshooting
+
+**HACS shows the repository `fc-smart-home-hacs`.** That repository is archived
+and gets no new versions. To switch without losing your entities, do these
+steps in order and do not restart in between: remove it in HACS (this deletes
+the integration's files, not its configuration), add
+`https://github.com/JuanmanDev/fc-smart-home-assistant` as a custom repository,
+download it, and then restart Home Assistant once.
+
+**The integration shows "Failed to unload" and the lock disappears.** Versions
+up to 1.3.1 could not be reloaded in the session that imported the history: an
+options change or a renewed cloud login was enough (the log shows
+`'_asyncio.Task' object is not callable`). Update and restart Home Assistant.
 
 **Remote unlock doesn't work.** Many Fingerchip locks require the cloud bridge
 (gateway) or the app connected via BLE relays; if `fcctl unlock` errors, your

@@ -27,7 +27,13 @@ from .crypto import (
     rsa_private_decrypt,
 )
 from .endpoints import EndpointRegistry
-from .errors import FcApiError, FcAuthError, FcConnectionError, FcError
+from .errors import (
+    FcApiError,
+    FcAuthError,
+    FcConnectionError,
+    FcError,
+    FcNotVerifiedError,
+)
 from .models import (
     ControlResult,
     Device,
@@ -45,6 +51,7 @@ _LOGGER = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
 RETRY_BACKOFF = 1.5
+OPEN_COMMANDS = frozenset({"remote_unlock", "control"})  # both are /v2/lock/openLock
 REQUEST_TIMEOUT = 15
 RATE_LIMIT_STATUS = 672  # vendor-specific: too many requests, retry in 3 min
 TOKEN_EXPIRED_STATUS = 690  # vendor-specific: token expired -> re-login
@@ -149,6 +156,7 @@ class FcClient:
         self._private_key_b64 = private_key_b64 or _find_protocol_secret("private_key")
         self._session_key: bytes | None = None  # negotiated AES key
         self._cookie_session: str | None = None  # SESSION cookie value (b64)
+        self._relogin_lock = asyncio.Lock()
 
     # ---------- transport ----------
 
@@ -222,6 +230,7 @@ class FcClient:
         payload: dict | None = None,
         auth: bool = True,
         retries: int = MAX_RETRIES,
+        relogin: bool = True,
     ) -> Any:
         """Send an encrypted request; returns the decrypted JSON envelope."""
         if auth and not (self.tokens and self.tokens.access_token and self._session_key):
@@ -234,6 +243,7 @@ class FcClient:
         body = aes_encrypt_hex(key, json.dumps(payload or {})) if payload is not None else None
 
         last_error: Exception | None = None
+        token_expired = False
         for attempt in range(retries):
             try:
                 async with session.request(method, url, data=body, headers=headers) as resp:
@@ -242,14 +252,8 @@ class FcClient:
                         await asyncio.sleep(min(RETRY_BACKOFF**attempt, 8))
                         continue
                     if resp.status == TOKEN_EXPIRED_STATUS:
-                        if auth and self._password and attempt == 0:
-                            _LOGGER.info("Cloud token expired (690). Re-login...")
-                            with contextlib.suppress(FcError):
-                                await self.login()
-                                return await self._request(
-                                    method, url, payload, auth=auth, retries=1
-                                )
-                        raise FcAuthError(f"Token expired (690) from {url}")
+                        token_expired = True
+                        break
                     if resp.status >= 400:
                         # error bodies are encrypted too
                         message = text[:200]
@@ -279,6 +283,9 @@ class FcClient:
                             msg = str(envelope.get("message") or plain[:200])
                             code = envelope.get("result")
                             if code in (1001, 401) or "token" in msg.lower():
+                                if auth and relogin and self._password:
+                                    token_expired = True
+                                    break
                                 raise FcAuthError(f"API result {code}: {msg}")
                             raise FcApiError(f"API result {code}: {msg}",
                                              code=code, payload=envelope)
@@ -287,10 +294,34 @@ class FcClient:
                 last_error = err
                 if attempt < retries - 1:
                     await asyncio.sleep(min(RETRY_BACKOFF**attempt, 8))
+        if token_expired:
+            if not (auth and relogin and self._password):
+                raise FcAuthError(f"Token expired (690) from {url}")
+            _LOGGER.info("Cloud token expired. Re-login...")
+            # login errors propagate with their own type: an outage during the
+            # re-login must not look like bad credentials
+            await self._renew_token(headers["token"])
+            if payload and "token" in payload:
+                payload = {**payload, "token": self.tokens.access_token}
+            return await self._request(
+                method, url, payload, auth=auth, retries=retries, relogin=False
+            )
         raise FcConnectionError(f"Request to {url} failed: {last_error}")
 
+    async def _renew_token(self, expired_token: str) -> None:
+        """Log in again unless another request already replaced the token."""
+        async with self._relogin_lock:
+            if self.tokens and self.tokens.access_token != expired_token:
+                return
+            await self.login()
+
     async def _post(self, path_key: str, payload: dict | None = None, auth: bool = True) -> dict:
-        body = await self._request("POST", self.endpoints.url(path_key), payload=payload, auth=auth)
+        # never resend an open command by itself: after a lost response the
+        # door may already be open, and a resend would open it again later
+        retries = 1 if path_key in OPEN_COMMANDS else MAX_RETRIES
+        body = await self._request(
+            "POST", self.endpoints.url(path_key), payload=payload, auth=auth, retries=retries
+        )
         if isinstance(body, dict) and "result" in body:
             if body.get("result") != RESULT_OK:
                 raise FcApiError(
@@ -315,18 +346,31 @@ class FcClient:
         headers = self._base_headers()
         headers["Content-Type"] = "application/x-www-form-urlencoded"
         headers.pop("Cookie", None)
-        async with session.post(
-            self.endpoints.url("security_key"), data=self._secure_data, headers=headers
-        ) as resp:
-            text = await resp.text()
-            if resp.status != 200:
-                raise FcAuthError(f"getSecurityKey HTTP {resp.status}: {text[:120]}")
+        # No credentials are sent here, so a failure is never an auth error:
+        # reporting it as one would ask the user for a new password whenever
+        # the vendor cloud is down.
+        try:
+            async with session.post(
+                self.endpoints.url("security_key"), data=self._secure_data, headers=headers
+            ) as resp:
+                text = await resp.text()
+                if resp.status != 200:
+                    raise FcApiError(
+                        f"getSecurityKey HTTP {resp.status}: {text[:120]}", code=resp.status
+                    )
+                cookie = resp.cookies.get("SESSION")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise FcConnectionError(f"getSecurityKey failed: {err}") from err
+        try:
             env = json.loads(text)
-            if env.get("result") != RESULT_OK or not env.get("data"):
-                raise FcAuthError(f"getSecurityKey failed: {env.get('message')}")
-            cookie = resp.cookies.get("SESSION")
-            if cookie:
-                self._cookie_session = cookie.value
+        except json.JSONDecodeError as err:
+            raise FcConnectionError("getSecurityKey returned a non-JSON response") from err
+        if env.get("result") != RESULT_OK or not env.get("data"):
+            raise FcApiError(
+                f"getSecurityKey failed: {env.get('message')}", code=env.get("result")
+            )
+        if cookie:
+            self._cookie_session = cookie.value
         private = load_private_key(self._private_key_b64)
         payload = rsa_private_decrypt(private, base64.b64decode(env["data"]))
         if not payload or len(payload) < 16:
@@ -340,8 +384,11 @@ class FcClient:
         """Full login: handshake + loginPassword (or loginToken if we have a token)."""
         # token renewal path: cheaper than a fresh login
         if self.tokens and self.tokens.access_token:
-            with contextlib.suppress(FcError):
+            try:
                 return await self._login_token()
+            except FcError:
+                if not self._password:
+                    raise
         return await self._login_password()
 
     async def _login_token(self) -> TokenPair:
@@ -570,7 +617,7 @@ class FcClient:
         # (e.g. 10 = warn below 10%); the top-level payload has no flag
         category = raw.get("deviceCategory") or {}
         low_threshold = category.get("lowbattery")
-        battery_val = raw.get("battery")
+        battery_val = dev.battery
         low_battery: bool | None = None
         if isinstance(low_threshold, int) and isinstance(battery_val, int):
             low_battery = battery_val <= low_threshold
@@ -579,7 +626,7 @@ class FcClient:
             device_id=device_id,
             locked=locked,
             door_open=raw_flag("doorState"),
-            battery=raw.get("battery"),
+            battery=dev.battery,
             online=True,
             # alarm/status flags from the verified device payload
             door_open_long=raw_flag("alarmLockNotClosed"),
@@ -697,6 +744,53 @@ class FcClient:
             raw=item,
         )
 
+    async def delete_user(self, device_id: str, user_id: str) -> ControlResult:
+        """Delete a lock user (request shape taken from the app's H5 bundle)."""
+        body = await self._post("users_delete", {
+            "deviceId": device_id,
+            "lockUserId": user_id,
+            "token": self.tokens.access_token,
+            "timestamp": now_ms(),
+        })
+        self._user_cache.pop(device_id, None)
+        return ControlResult(success=True, message="ok", raw=self._unwrap(body))
+
+    async def rename_user(self, device_id: str, user_id: str, name: str) -> ControlResult:
+        """Rename a lock user (request shape taken from the app's H5 bundle)."""
+        body = await self._post("users_update", {
+            "deviceId": device_id,
+            "lockUserId": user_id,
+            "userName": name,
+            "token": self.tokens.access_token,
+            "timestamp": now_ms(),
+        })
+        self._user_cache.pop(device_id, None)
+        return ControlResult(success=True, message="ok", raw=self._unwrap(body))
+
+    async def add_user(
+        self,
+        device_id: str,
+        name: str,
+        user_type: LockUserType,
+        password: str | None = None,
+        card_id: str | None = None,
+    ) -> ControlResult:
+        """Not implemented: the credential payload has not been verified.
+
+        The app encrypts the passcode per account and adds validity fields
+        that depend on the lock's network type. Guessing them could register
+        a wrong credential on a real door.
+        """
+        raise FcNotVerifiedError(
+            "Adding lock users is not supported yet; use the FC SmartHome app"
+        )
+
+    async def enroll_fingerprint(self, device_id: str, name: str) -> ControlResult:
+        """Not implemented: enrollment needs the app's websocket session."""
+        raise FcNotVerifiedError(
+            "Fingerprint enrollment is not supported yet; use the FC SmartHome app"
+        )
+
     # ---------- history ----------
 
     async def get_history(
@@ -727,6 +821,8 @@ class FcClient:
             return
         try:
             await self.get_users(device_id)
+        except FcAuthError:
+            raise
         except FcError:
             self._user_cache[device_id] = {}
 

@@ -1,8 +1,7 @@
 """Event entities: fire HA triggers for every lock/bell/alarm event.
 
-Uses HA's EventEntity contract: calling _trigger_event(event_type, data)
-advances the entity's `event` attribute, which the `platform: event` trigger
-listens to. One trigger per distinct new access event (dedup by coordinator).
+The coordinator dedups events and calls the entity once per new one; events
+from before the start are listed in `recent_events` but never triggered.
 """
 
 from __future__ import annotations
@@ -10,9 +9,11 @@ from __future__ import annotations
 from collections import deque
 
 from homeassistant.components.event import EventEntity
+from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .api.models import LockEvent
 from .const import DOMAIN
 from .coordinator import FcCoordinator
 
@@ -32,6 +33,8 @@ class FCEventEntity(CoordinatorEntity, EventEntity):
 
     _attr_has_entity_name = True
     _attr_name = "Events"
+    # too large for the recorder (16 KB limit per state)
+    _unrecorded_attributes = frozenset({"recent_events"})
 
     def __init__(self, coordinator: FcCoordinator, device_id: str) -> None:
         super().__init__(coordinator)
@@ -45,7 +48,6 @@ class FCEventEntity(CoordinatorEntity, EventEntity):
             model=device.model,
         )
         self._recent: deque = deque(maxlen=50)
-        self._last_key: tuple | None = None
 
     @property
     def event_types(self) -> list[str]:
@@ -72,47 +74,21 @@ class FCEventEntity(CoordinatorEntity, EventEntity):
             ),
         }
 
-    def _handle_coordinator_update(self) -> None:
-        log = self.coordinator.access_log.get(self.device_id)
-        if log:
-            # fire every event newer than the last one we already fired,
-            # oldest first (several can arrive in a single poll cycle)
-            pending = []
-            for entry in log:  # newest-first
-                key = (
-                    entry.get("event_type"),
-                    entry.get("timestamp"),
-                    entry.get("user_id"),
-                    entry.get("method"),
-                )
-                if key == self._last_key:
-                    break
-                pending.append((key, entry))
-            if self._last_key is None:
-                # first sync after startup: adopt the existing history
-                # without replaying old events as new triggers
-                if pending:
-                    self._last_key = pending[0][0]
-                    for _key, entry in pending:
-                        self._recent.appendleft(
-                            dict(entry, event_type=entry.get("event_type"))
-                        )
-            else:
-                for key, entry in reversed(pending):
-                    data = {
-                        "device_id": self.device_id,
-                        "method": entry.get("method"),
-                        "user": entry.get("user"),
-                        "user_id": entry.get("user_id"),
-                        "remote": entry.get("remote"),
-                        "timestamp": entry.get("timestamp"),
-                        "description": entry.get("description"),
-                    }
-                    self._recent.appendleft(
-                        dict(data, event_type=entry.get("event_type"))
-                    )
-                    # advances the `event` attribute -> event-platform triggers
-                    self._trigger_event(entry.get("event_type") or "unknown", data)
-                if pending:
-                    self._last_key = pending[0][0]
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._recent.extend(
+            list(self.coordinator.access_log.get(self.device_id, ()))[: self._recent.maxlen]
+        )
+        self.async_on_remove(
+            self.coordinator.add_event_listener(self.device_id, self._handle_event)
+        )
+
+    @callback
+    def _handle_event(self, ev: LockEvent) -> None:
+        """Fire one trigger and write the state, so no event is skipped when
+        several arrive in the same poll."""
+        data = ev.to_dict()
+        self._recent.appendleft(dict(data))
+        # event_type is the entity's own attribute
+        self._trigger_event(data.pop("event_type"), data)
         self.async_write_ha_state()

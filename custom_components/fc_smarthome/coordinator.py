@@ -2,8 +2,9 @@
 
 Event-first design:
 - every cycle pulls device list + statuses + history deltas
-- new history entries fire both the legacy bus event and update the
-  EventEntity + last_event sensor immediately
+- the first poll after a (re)start only primes the state: events that
+  happened before are recorded, not replayed as new triggers
+- new history entries fire the bus event and the EventEntity immediately
 - keeps an in-memory access-log ring buffer per device (who/how/when)
 - tracks bell rings (doorbell playing state) for binary_sensor exposure
 """
@@ -14,6 +15,7 @@ import asyncio
 import logging
 import time
 from collections import deque
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -46,9 +48,10 @@ except ImportError:  # library-only environment (CLI, tests)
         pass
 
 from .api.client import FcClient
-from .api.errors import FcAuthError
+from .api.errors import FcAuthError, FcError
 from .api.models import Device, LockEvent, LockEventType, LockStatus, UnlockMethod
 from .const import DEFAULT_POLL_INTERVAL, EVENT_FC_EVENT
+from .local.ble import _normalize as normalize_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -58,6 +61,42 @@ BELL_LATCH_SECONDS = 30
 # vendor API needs a millis-epoch fromTime (seconds values return the
 # full history; verified live 2026-09-11) and the pipeline dedups events
 HISTORY_POLL_WINDOW_MS = 7 * 86_400_000
+# the lock re-locks itself shortly after each unlock
+RELOCK_SECONDS = 10
+# one unlock is reported by the cloud and by the lock's own BLE records;
+# reports of the same type this close together are the same event
+SAME_EVENT_SECONDS = 60
+# advertisements arrive about once a second; refresh entities at most this often
+BLE_STATE_INTERVAL = 30
+
+
+def device_ble_mac(device: Device | None) -> str | None:
+    """BLE address of a device in the AA:BB:CC:DD:EE:FF form HA uses.
+
+    The cloud sends raw hex (AABBCCDDEEFF), which never matches the
+    addresses reported by Home Assistant's bluetooth integration.
+    """
+    if device is None:
+        return None
+    mac = device.capabilities.get("bleMac") or device.capabilities.get("mac")
+    return normalize_mac(str(mac)) if mac else None
+
+
+_EPOCH = datetime.fromtimestamp(0, tz=timezone.utc)
+
+
+def _entry_time(entry: dict) -> datetime:
+    """Timestamp of an access-log entry (epoch when missing)."""
+    value = entry.get("timestamp")
+    return datetime.fromisoformat(value) if value else _EPOCH
+
+
+def _event_source(ev: LockEvent) -> str:
+    return "cloud" if "messageKey" in ev.raw else "lock"
+
+
+def _log_entry(ev: LockEvent) -> dict:
+    return {**ev.to_dict(), "source": _event_source(ev)}
 
 
 class FcCoordinator(DataUpdateCoordinator):
@@ -84,118 +123,102 @@ class FcCoordinator(DataUpdateCoordinator):
         self.device_model: dict[str, str | None] = {}
         self.user_cache: dict[str, dict[int, str]] = {}
         self.router: Any | None = None
-        self._ble_sync_tasks: dict[str, asyncio.Task] = {}
-        self._last_ble_sync: dict[str, float] = {}
+        self._primed: set[str] = set()
+        self._event_listeners: dict[str, list[Callable[[LockEvent], None]]] = {}
+        self._timers: dict[str, asyncio.TimerHandle] = {}
+        self._last_ble_state: dict[str, float] = {}
         interval = entry.options.get("poll_interval", DEFAULT_POLL_INTERVAL)
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name="FC SmartHome",
             update_interval=timedelta(seconds=max(15, int(interval))),
         )
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            cloud_auth_failed = False
-            devices = []
-            try:
-                if self.client.tokens and self.client.tokens.valid and self.client.has_session:
-                    devices = await self.client.get_devices()
-                elif self.client.email and getattr(self.client, "_password", None):
-                    try:
-                        await self.client.ensure_logged_in()
-                        devices = await self.client.get_devices()
-                    except FcAuthError as err:
-                        _LOGGER.debug("Cloud auth expired/unavailable: %s", err)
-                        cloud_auth_failed = True
-                else:
-                    # tokens restored but no negotiated session key (post-restart)
-                    await self.client.login()
-                    devices = await self.client.get_devices()
-            except FcAuthError as err:
-                _LOGGER.debug("Could not fetch devices from cloud (auth): %s", err)
-                cloud_auth_failed = True
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("Could not fetch devices from cloud: %s", err)
-
-            if devices:
+            await self.client.ensure_logged_in()
+            devices = await self.client.get_devices()
+            if devices or not self.devices:
                 self.devices = {d.device_id: d for d in devices}
-            elif not self.devices and self.entry and self.entry.data.get("devices"):
-                for dev_dict in self.entry.data["devices"]:
-                    d = Device(
-                        device_id=dev_dict["device_id"],
-                        name=dev_dict.get("name", "Smart Lock"),
-                        model=dev_dict.get("model", ""),
-                        category=dev_dict.get("category", "lock"),
-                        manufacturer=dev_dict.get("manufacturer", "Fingerchip"),
-                        online=dev_dict.get("online", True),
-                        capabilities=dev_dict.get("capabilities", {}),
-                    )
-                    self.devices[d.device_id] = d
-
-            for device_id, device in list(self.devices.items()):
-                if not cloud_auth_failed:
-                    try:
-                        # user list once per device: lets get_history enrich
-                        # UnlockMethod.UNKNOWN events (cloud only reports the
-                        # credential owner; the user list has the type)
-                        await self.client._ensure_user_cache(device_id)
-                    except FcAuthError:
-                        cloud_auth_failed = True
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.debug(
-                            "user list fetch failed for %s: %s", device_id, err
-                        )
-                if not cloud_auth_failed:
-                    try:
-                        # history first: unlock events feed the auto-relock
-                        # window used by get_device_status
-                        events = await self.client.get_history(
-                            device_id,
-                            limit=30,
-                            from_ms=int(time.time() * 1000) - HISTORY_POLL_WINDOW_MS,
-                        )
-                        self._process_new_events(device_id, events)
-                    except FcAuthError:
-                        cloud_auth_failed = True
-                    except Exception:  # noqa: BLE001
-                        _LOGGER.debug("history fetch failed for %s", device_id)
-                if not cloud_auth_failed:
-                    try:
-                        self.statuses[device_id] = await self.client.get_device_status(
-                            device_id
-                        )
-                    except FcAuthError:
-                        cloud_auth_failed = True
-                    except Exception:  # noqa: BLE001
-                        _LOGGER.debug("status fetch failed for %s", device_id)
-                if device_id not in self.statuses:
-                    battery = device.battery if device.battery is not None else 85
-                    self.statuses[device_id] = LockStatus(
-                        device_id=device_id,
-                        locked=True,
-                        battery=battery,
-                        online=device.online,
-                        door_open=False,
-                        tamper=False,
-                        low_battery=False,
-                    )
-            return {
-                "devices": self.devices,
-                "statuses": self.statuses,
-                "last_event": self.last_event,
-            }
+            for device_id in list(self.devices):
+                await self._async_update_device(device_id)
         except FcAuthError as err:
-            # platinum: route auth failures into HA's reauth flow
             raise ConfigEntryAuthFailed(f"FC SmartHome auth failed: {err}") from err
-        except Exception as err:  # noqa: BLE001
-            if self.devices:
-                return {
-                    "devices": self.devices,
-                    "statuses": self.statuses,
-                    "last_event": self.last_event,
-                }
+        except FcError as err:
             raise UpdateFailed(f"FC SmartHome update failed: {err}") from err
+        self._expire_bells()
+        return {
+            "devices": self.devices,
+            "statuses": self.statuses,
+            "last_event": self.last_event,
+        }
+
+    async def _async_update_device(self, device_id: str) -> None:
+        """Refresh one device; a failing call keeps its previous data."""
+        try:
+            # user list once per device: lets get_history enrich
+            # UnlockMethod.UNKNOWN events (cloud only reports the
+            # credential owner; the user list has the type)
+            await self.client._ensure_user_cache(device_id)
+            # history first: unlock events feed the auto-relock
+            # window used by get_device_status
+            events = await self.client.get_history(
+                device_id,
+                limit=30,
+                from_ms=int(time.time() * 1000) - HISTORY_POLL_WINDOW_MS,
+            )
+            self._process_new_events(device_id, events, fire=device_id in self._primed)
+            self._primed.add(device_id)
+        except FcAuthError:
+            raise
+        except FcError as err:
+            _LOGGER.debug("history fetch failed for %s: %s", device_id, err)
+        try:
+            status = await self.client.get_device_status(device_id)
+        except FcAuthError:
+            raise
+        except FcError as err:
+            _LOGGER.debug("status fetch failed for %s: %s", device_id, err)
+            return
+        # RSSI only comes from BLE advertisements
+        status.signal = self.signal_strengths.get(device_id)
+        self.statuses[device_id] = status
+
+    async def async_shutdown(self) -> None:
+        """Cancel pending timers when the entry unloads."""
+        for timer in self._timers.values():
+            timer.cancel()
+        self._timers.clear()
+        await super().async_shutdown()
+
+    def _notify_entities(self) -> None:
+        """Write entity states now instead of waiting for the next poll."""
+        if _HA_AVAILABLE:
+            self.async_update_listeners()
+
+    def _call_later(self, key: str, delay: float, action: Callable[[], None]) -> None:
+        """Run action after delay, replacing a pending timer with the same key."""
+        if not _HA_AVAILABLE:
+            return
+        if (pending := self._timers.pop(key, None)) is not None:
+            pending.cancel()
+
+        def _run() -> None:
+            self._timers.pop(key, None)
+            action()
+            self.async_update_listeners()
+
+        self._timers[key] = self.hass.loop.call_later(delay, _run)
+
+    def add_event_listener(
+        self, device_id: str, listener: Callable[[LockEvent], None]
+    ) -> Callable[[], None]:
+        """Call listener for every new event of a device; returns the remover."""
+        listeners = self._event_listeners.setdefault(device_id, [])
+        listeners.append(listener)
+        return lambda: listeners.remove(listener)
 
     def _expire_bells(self) -> None:
         now = time.time()
@@ -207,48 +230,76 @@ class FcCoordinator(DataUpdateCoordinator):
         for device_id in expired:
             self.bell_active.pop(device_id, None)
 
-    def _process_new_events(self, device_id: str, events: list[LockEvent]) -> None:
+    def _process_new_events(
+        self,
+        device_id: str,
+        events: list[LockEvent],
+        fire: bool = True,
+        only_newer: bool = False,
+    ) -> int:
+        """Record events not seen before; returns how many were new.
+
+        fire=False records them silently (history from before the start).
+        only_newer=True fires just the events newer than everything already
+        known, for sources that also return older history.
+        """
         seen = self._seen_log_ids.setdefault(device_id, set())
         log = self.access_log.setdefault(device_id, deque(maxlen=ACCESS_LOG_MAX))
+        known = list(log)
+        newest_known = _entry_time(known[0]) if known else _EPOCH
         fresh: list[LockEvent] = []
         for ev in events:
             key = self._event_key(ev)
             if key in seen:
                 continue
             seen.add(key)
-            fresh.append(ev)
+            if not self._is_cross_source_duplicate(ev, known):
+                fresh.append(ev)
         if not fresh:
-            return
+            return 0
+        fresh.sort(key=lambda ev: ev.timestamp or _EPOCH)
+        merged = [_log_entry(ev) for ev in reversed(fresh)] + known
+        merged.sort(key=_entry_time, reverse=True)
+        log.clear()
+        log.extend(merged[:ACCESS_LOG_MAX])
+        last = self.last_event.get(device_id)
+        if last is None or (fresh[-1].timestamp or _EPOCH) >= (last.timestamp or _EPOCH):
+            self.last_event[device_id] = fresh[-1]
+        # oldest first, so per-event state ends up with the newest value
         for ev in fresh:
-            log.appendleft(ev.to_dict())
-        self.last_event[device_id] = fresh[0]
-        # fire oldest-first so per-event state tracking (doorbell ring,
-        # last unlock) ends up with the NEWEST value as the final write
-        for ev in reversed(fresh):
-            self._fire_event(ev)
-        _LOGGER.debug("fired %d new events for %s", len(fresh), device_id)
+            self._track_state(ev)
+            if fire and (not only_newer or (ev.timestamp or _EPOCH) >= newest_known):
+                self._fire_event(ev)
+        return len(fresh)
 
-    def _process_new_events_single(self, ev: LockEvent) -> bool:
-        """Dedup+record+fire one event (used by fetch_history service)."""
-        seen = self._seen_log_ids.setdefault(ev.device_id, set())
-        key = self._event_key(ev)
-        if key in seen:
+    @staticmethod
+    def _is_cross_source_duplicate(ev: LockEvent, known: list[dict]) -> bool:
+        """True when the other source (cloud or lock) already reported ev."""
+        if ev.timestamp is None:
             return False
-        seen.add(key)
-        self.access_log.setdefault(ev.device_id, deque(maxlen=ACCESS_LOG_MAX)).appendleft(
-            ev.to_dict()
-        )
-        self.last_event[ev.device_id] = ev
-        self._fire_event(ev)
-        return True
+        source = _event_source(ev)
+        for entry in known:
+            if (
+                entry.get("source") != source
+                and not entry.get("confirmed")
+                and entry["event_type"] == ev.type.value
+                and abs((_entry_time(entry) - ev.timestamp).total_seconds())
+                <= SAME_EVENT_SECONDS
+            ):
+                # one report confirms one entry: a second real unlock within
+                # the same minute is still recorded
+                entry["confirmed"] = True
+                return True
+        return False
 
     @staticmethod
     def _event_key(ev: LockEvent) -> tuple:
+        # no method here: it is derived from the lock's user list, so it
+        # changes when a user is deleted and old events would look new
         return (
             ev.timestamp.isoformat() if ev.timestamp else "",
             ev.type.value,
             ev.user_id or "",
-            ev.method.value if ev.method else "",
             str(ev.raw.get("id", "")),
         )
 
@@ -268,8 +319,20 @@ class FcCoordinator(DataUpdateCoordinator):
             "description": ev.description,
         }
         if ev.type is LockEventType.BELL:
-            now = time.time()
-            self.bell_active[device_id] = now
+            self.bell_active[device_id] = time.time()
+            self._call_later(
+                f"bell_{device_id}", BELL_LATCH_SECONDS + 1, self._expire_bells
+            )
+        hass_obj = self.__dict__.get("hass")
+        if hass_obj and hasattr(hass_obj, "bus") and hasattr(hass_obj.bus, "async_fire"):
+            hass_obj.bus.async_fire(EVENT_FC_EVENT, payload)
+        for listener in list(self.__dict__.get("_event_listeners", {}).get(device_id, ())):
+            listener(ev)
+
+    def _track_state(self, ev: LockEvent) -> None:
+        """Update last unlock / last ring / ring count from one new event."""
+        device_id = ev.device_id
+        if ev.type is LockEventType.BELL:
             prev_ring = self.doorbell_last_ring.get(device_id)
             # keep the NEWEST ring timestamp (older events may fire after
             # newer ones during history backfill)
@@ -290,9 +353,6 @@ class FcCoordinator(DataUpdateCoordinator):
                 self.last_unlock_method[device_id] = (
                     ev.method.value if ev.method else "unknown"
                 )
-        hass_obj = self.__dict__.get("hass")
-        if hass_obj and hasattr(hass_obj, "bus") and hasattr(hass_obj.bus, "async_fire"):
-            hass_obj.bus.async_fire(EVENT_FC_EVENT, payload)
 
     def trigger_doorbell(self, device_id: str) -> None:
         """Explicitly trigger a doorbell ringing event."""
@@ -304,9 +364,8 @@ class FcCoordinator(DataUpdateCoordinator):
             timestamp=now_dt,
             description="Doorbell ringing",
         )
-        self._process_new_events_single(ev)
-        if _HA_AVAILABLE and "async_update_listeners" in self.__dict__:
-            self.async_update_listeners()
+        self._process_new_events(device_id, [ev])
+        self._notify_entities()
 
     def prime_from_history(self, device_id: str, events: list[LockEvent]) -> None:
         """Derive session-state (last unlock, last bell, ring count) from
@@ -338,9 +397,13 @@ class FcCoordinator(DataUpdateCoordinator):
             self.doorbell_ring_count[device_id] = known_bells
 
     def handle_ble_advertisement(self, device_id: str, service_info: Any) -> None:
-        """Handle incoming BLE advertisement from HA bluetooth scanner."""
+        """Handle incoming BLE advertisement from HA bluetooth scanner.
+
+        Passive on purpose: opening a GATT session on every wake-up would
+        drain the lock's battery and compete with unlock commands. Records
+        are read over BLE only on request (Sync button / fetch_history).
+        """
         now = time.time()
-        last_seen = self.ble_last_seen.get(device_id, 0)
         self.ble_last_seen[device_id] = now
 
         rssi = getattr(service_info, "rssi", None)
@@ -349,59 +412,35 @@ class FcCoordinator(DataUpdateCoordinator):
             if device_id in self.statuses:
                 self.statuses[device_id].signal = rssi
 
-        # Check if this advertisement is stale (e.g. replayed from HA cache on startup)
+        # HA replays cached advertisements when the callback is registered
         adv_time = getattr(service_info, "time", None)
-        is_stale = False
-        if adv_time is not None:
-            age = abs(time.monotonic() - adv_time)
-            if age > 10.0:
-                is_stale = True
-                _LOGGER.debug("Ignoring stale BLE adv for %s (age=%.1fs)", device_id, age)
+        is_stale = adv_time is not None and abs(time.monotonic() - adv_time) > 10.0
 
         mfg = getattr(service_info, "manufacturer_data", {}) or {}
-        _LOGGER.info(
-            "BLE adv for %s (connectable=%s, rssi=%s): mfg=%s",
-            device_id,
-            getattr(service_info, "connectable", None),
-            rssi,
-            {k: v.hex() if hasattr(v, "hex") else v for k, v in mfg.items()},
-        )
-        data = mfg.get(2050) or mfg.get(0x0802)
+        data = mfg.get(0x0802)
         if data and len(data) >= 15:
-            lock_status = data[14]
-            _LOGGER.info(
-                "BLE mfg status for %s: 0x%02x (%d) full=%s",
-                device_id,
-                lock_status,
-                lock_status,
-                data.hex(),
+            _LOGGER.debug(
+                "BLE adv for %s: rssi=%s status=0x%02x full=%s",
+                device_id, rssi, data[14], data.hex(),
             )
-            # Check for bell bit in manufacturer data
-            if (lock_status & 0x02) or (lock_status & 0x40) or (len(data) > 15 and data[15] == 1):
+            ringing = bool(data[14] & 0x42) or (len(data) > 15 and data[15] == 1)
+            # these bits are not confirmed on hardware: ring only when they
+            # change, so a constantly set bit cannot ring over and over
+            ring_bits = self.__dict__.setdefault("_ble_ring_bits", {})
+            was_ringing = ring_bits.get(device_id, False)
+            ring_bits[device_id] = ringing
+            latched = now - self.bell_active.get(device_id, 0) < BELL_LATCH_SECONDS
+            if ringing and not was_ringing and not is_stale and not latched:
                 self.trigger_doorbell(device_id)
 
-        # Wakeup burst detection: if lock was dormant for > 10s and advertisement is fresh
-        if not is_stale:
-            was_sleeping = (now - last_seen) > 10.0
-            self.async_trigger_ble_sync(device_id, force=was_sleeping)
-        if _HA_AVAILABLE and "async_update_listeners" in self.__dict__:
-            self.async_update_listeners()
+        last_states = self.__dict__.setdefault("_last_ble_state", {})
+        if now - last_states.get(device_id, 0) >= BLE_STATE_INTERVAL:
+            last_states[device_id] = now
+            self._notify_entities()
 
-    def async_trigger_ble_sync(self, device_id: str, force: bool = False) -> None:
-        """Trigger background BLE synchronization task (throttled)."""
-        if not _HA_AVAILABLE or not self.hass:
-            return
-        now = time.time()
-        last = self._last_ble_sync.get(device_id, 0)
-        if not force and (now - last) < 3.0:
-            return
-        task = self._ble_sync_tasks.get(device_id)
-        if task and not task.done():
-            return
-        self._last_ble_sync[device_id] = now
-        self._ble_sync_tasks[device_id] = self.hass.async_create_task(
-            self.async_sync_ble_records(device_id)
-        )
+    def _set_locked(self, device_id: str) -> None:
+        if device_id in self.statuses:
+            self.statuses[device_id].locked = True
 
     async def async_sync_ble_records(self, device_id: str) -> list[dict]:
         """Query lock over BLE for records, diagnostics, battery and user info."""
@@ -411,7 +450,7 @@ class FcCoordinator(DataUpdateCoordinator):
         dev = self.devices.get(device_id)
         if not dev:
             return []
-        ble_mac = dev.capabilities.get("bleMac") or dev.capabilities.get("mac")
+        ble_mac = device_ble_mac(dev)
         if not ble_mac:
             return []
 
@@ -530,7 +569,8 @@ class FcCoordinator(DataUpdateCoordinator):
                     )
                     events.append(ev)
 
-                    if dt and (
+                    now = datetime.now(timezone.utc)
+                    if dt and dt <= now + timedelta(minutes=1) and (
                         not self.last_unlock_time.get(device_id)
                         or dt > self.last_unlock_time[device_id]
                     ):
@@ -539,19 +579,16 @@ class FcCoordinator(DataUpdateCoordinator):
                             f"User {uid}" if uid else None
                         )
                         self.last_unlock_method[device_id] = method_str
-                        if device_id in self.statuses:
+                        # old records must not show the door as open now
+                        if device_id in self.statuses and now - dt < timedelta(
+                            seconds=RELOCK_SECONDS
+                        ):
                             self.statuses[device_id].locked = False
-
-                            async def _relock(d_id=device_id):
-                                await asyncio.sleep(10)
-                                if d_id in self.statuses:
-                                    self.statuses[d_id].locked = True
-                                    if _HA_AVAILABLE and "async_update_listeners" in self.__dict__:
-                                        self.async_update_listeners()
-
-                            hass_obj = self.__dict__.get("hass")
-                            if hass_obj and hasattr(hass_obj, "async_create_task"):
-                                hass_obj.async_create_task(_relock())
+                            self._call_later(
+                                f"relock_{device_id}",
+                                RELOCK_SECONDS,
+                                lambda: self._set_locked(device_id),
+                            )
 
                 elif rtype in (8, 9, 10, 11, 12, 13, 14):  # Alarms
                     alarm_info = {
@@ -575,10 +612,9 @@ class FcCoordinator(DataUpdateCoordinator):
                     events.append(ev)
 
             if events:
-                self._process_new_events(device_id, events)
+                self._process_new_events(device_id, events, only_newer=True)
 
-            if _HA_AVAILABLE and "async_update_listeners" in self.__dict__:
-                self.async_update_listeners()
+            self._notify_entities()
             return [ev.to_dict() for ev in events]
         except Exception as err:
             _LOGGER.warning("BLE sync failed for %s: %s", device_id, err, exc_info=True)

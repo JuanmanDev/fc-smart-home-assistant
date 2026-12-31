@@ -13,13 +13,14 @@ Degradation is graceful by design:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 
 from homeassistant.components.lock import LockEntity, LockEntityFeature
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import CONF_CONCURRENT_UNLOCK, DOMAIN
+from .const import CONF_CONCURRENT_UNLOCK, DEFAULT_CONCURRENT_UNLOCK, DOMAIN
 from .coordinator import FcCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -125,19 +126,18 @@ class FCLock(CoordinatorEntity, LockEntity):
         return bool(self.router and getattr(self.router, "ble_manager", None))
 
     async def _try_ble_unlock(self) -> bool:
-        """Attempt a full BLE unlock (connect + handshake + open).
+        """Attempt a full local unlock (connect + handshake + open).
 
         Returns True on success; False when BLE is unavailable or the
-        exchange failed (the lock may be unreachable). Never raises.
+        exchange failed (the lock may be unreachable). Never raises and never
+        uses the cloud: the caller runs the cloud flow itself, and a second
+        open command could reopen the door after it was closed.
         """
         if not self._ble_available():
             return False
         try:
-            result = await self.router.unlock(self.device_id)
-            if result.success and "BLE" in (result.message or ""):
-                return True
-            _LOGGER.debug("router unlock did not use BLE (%s)", result.message)
-            return False
+            result = await self.router.unlock_local(self.device_id)
+            return bool(result and result.success)
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("BLE unlock path failed: %s", err)
             return False
@@ -202,7 +202,8 @@ class FCLock(CoordinatorEntity, LockEntity):
                     )
                     await asyncio.sleep(CLOUD_RETRY_INTERVAL)
                     continue
-                raise  # different error: do not mask it
+                # different error: do not mask it
+                raise HomeAssistantError(f"Cloud unlock failed: {err}") from err
         # retries exhausted — guide the user instead of a cryptic error
         await self._notify_wake_guidance()
         raise HomeAssistantError(WAKE_GUIDANCE) from last_error
@@ -227,53 +228,40 @@ class FCLock(CoordinatorEntity, LockEntity):
             self._set_busy(None)
 
     def _concurrent_unlock_enabled(self) -> bool:
+        # entry.options is a mappingproxy, not a dict
         entry = getattr(self.coordinator, "config_entry", None)
-        if entry is not None and hasattr(entry, "options") and isinstance(entry.options, dict):
-            return bool(entry.options.get(CONF_CONCURRENT_UNLOCK, False))
-        return False
+        options = getattr(entry, "options", None)
+        if not isinstance(options, Mapping):
+            return False
+        return bool(options.get(CONF_CONCURRENT_UNLOCK, DEFAULT_CONCURRENT_UNLOCK))
 
     async def _concurrent_unlock(self) -> None:
         """Race BLE unlock and Cloud unlock concurrently.
 
-        Whichever unlatches the door first wins and cancels the other.
-        If BLE fails or is out of range, the cloud retry loop continues
-        uninterrupted until its deadline.
+        The first success wins and cancels the other channel. A failure on one
+        channel leaves the other running; the cloud error is raised only when
+        both have failed.
         """
         import asyncio
-        import contextlib
 
         ble_task = asyncio.create_task(self._try_ble_unlock())
         cloud_task = asyncio.create_task(self._cloud_unlock_with_retries())
-
+        pending = {ble_task, cloud_task}
         try:
-            done, _ = await asyncio.wait(
-                [ble_task, cloud_task],
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if ble_task in done:
-                try:
-                    if ble_task.result():
-                        _LOGGER.info(
-                            "Concurrent unlock: BLE succeeded first for %s",
-                            self.device_id,
-                        )
-                        cloud_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await cloud_task
-                        return
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("BLE task raised: %s", err)
-            # If BLE finished with False or Cloud finished first:
-            await cloud_task
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                if ble_task in done and ble_task.result():
+                    _LOGGER.info("Concurrent unlock: BLE won for %s", self.device_id)
+                    return
+                if cloud_task in done and cloud_task.exception() is None:
+                    return
+            cloud_task.result()  # both failed: raise the cloud error
         finally:
-            if not ble_task.done():
-                ble_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await ble_task
-            if not cloud_task.done():
-                cloud_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cloud_task
+            ble_task.cancel()
+            cloud_task.cancel()
+            await asyncio.gather(ble_task, cloud_task, return_exceptions=True)
 
     async def async_unlock(self, **kwargs):
         """Open the door. If concurrent unlock is enabled and BLE is available,
